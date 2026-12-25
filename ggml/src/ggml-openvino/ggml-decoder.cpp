@@ -779,7 +779,12 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
             // a transposed V cache view is contiguous too when the attended length is the whole cache (one ubatch
             // that fills it)
             const bool v_trans_cache = m_model_params.v_trans && src_name.rfind("cache_v_l", 0) == 0;
-            if (ggml_is_contiguous(node->src[0]) && !v_trans_cache) {
+            // with several streams the view is contiguous within each stream only: the streams are kv_size cells apart
+            const ggml_tensor * view = node->src[0];
+            const bool stream_contiguous = view->nb[0] == ggml_type_size(view->type) &&
+                                           view->nb[1] == ggml_row_size(view->type, view->ne[0]) &&
+                                           view->nb[2] == view->nb[1] * view->ne[1];
+            if (stream_contiguous && !v_trans_cache) {
                 // -  19: [    64,     8,   256,     1] VIEW            cache_k_l0 (view)             [ 2,   128,  1024, 1048576]
                 //         [   512,  1024,     1,     1]      0: NONE     cache_k_l0                    [ 2,  1024, 1048576, 1048576]
                 // -  20: [    64,   256,     8,     1] PERMUTE         cache_k_l0 (view) (permuted)  [ 2,  1024,   128, 1048576]
@@ -1797,6 +1802,9 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
 
     auto * output_tensor = cgraph->nodes[cgraph->n_nodes - 1];
     compute_params.output_len = output_tensor->ne[1];
+    if (model_params.is_cacheless_attn) {
+        model_params.cacheless_output_rows = output_tensor->ne[1];
+    }
     {
         for (int i = 0; i < cgraph->n_nodes; i++) {
             const auto * node = cgraph->nodes[i];
@@ -1876,7 +1884,12 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
 
     } else if (is_output_idx(input, op)) {
         // output index
-        input_shape = ov::PartialShape{1, 1, 1, m_is_static ? m_compute_params.output_len : -1};
+        if (m_is_static && m_model_params.is_cacheless_attn) {
+            // Bound unchanged. A pooled graph has two index inputs of different lengths: out_ids and cls.
+            input_shape = ov::PartialShape{get_shape(input)};
+        } else {
+            input_shape = ov::PartialShape{1, 1, 1, m_is_static ? m_compute_params.output_len : -1};
+        }
 
     } else if (!m_is_static && is_dynamic_embedding_input(input, op)) {
         input_shape = ov::PartialShape{get_shape(input)};
@@ -3417,6 +3430,23 @@ const std::string & GgmlOvDecoder::get_op_type() const {
     return unknown_op;
 }
 
+bool GgmlOvDecoder::is_split_activation_input(const ggml_tensor * tensor, const ggml_tensor * op) const {
+    return tensor->type == GGML_TYPE_F32 && !(tensor->flags & GGML_TENSOR_FLAG_INPUT) &&
+           ggml_are_same_shape(tensor, op) &&
+           !(tensor->buffer != nullptr && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) &&
+           std::find(m_cgraph->nodes, m_cgraph->nodes + m_cgraph->n_nodes, tensor) ==
+               m_cgraph->nodes + m_cgraph->n_nodes;
+}
+
+bool GgmlOvDecoder::has_fixed_split_input(int64_t n_tokens) const {
+    return n_tokens > 0 && std::any_of(m_model_inputs.begin(), m_model_inputs.end(), [&](const auto & input) {
+               const ggml_tensor * tensor = m_inputs.at(input.first);
+               return (tensor->op != GGML_OP_NONE || strchr(tensor->name, '#') != nullptr) &&
+                      input.second.shape.is_static() &&
+                      std::find(tensor->ne + 1, tensor->ne + GGML_MAX_DIMS, n_tokens) != tensor->ne + GGML_MAX_DIMS;
+           });
+}
+
 void GgmlOvDecoder::compute_node_dynamic_dims() {
     auto visit_node = [&](auto && self, ggml_tensor * node) -> void {
         if (!node) {
@@ -3458,6 +3488,17 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 continue;
             }
             self(self, src);
+        }
+        if (!m_is_static && (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL)) {
+            // An activation computed by another backend (the experts of --n-cpu-moe) has no token dim recorded, take it from the other operand.
+            for (int i = 0; i < 2; i++) {
+                const int token_dim = m_node_dynamic_dims[node->src[1 - i]];
+                if (token_dim != -1 && m_node_dynamic_dims[node->src[i]] == -1 &&
+                    is_split_activation_input(node->src[i], node) &&
+                    node->src[i]->ne[token_dim] == node->src[1 - i]->ne[token_dim]) {
+                    m_node_dynamic_dims[node->src[i]] = token_dim;
+                }
+            }
         }
         switch (node->op) {
         case GGML_OP_NONE:
@@ -3802,6 +3843,10 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 (m_node_dynamic_dims[node->src[0]] == 0) ? -1 : m_node_dynamic_dims[node->src[0]];
             break;
         case GGML_OP_MUL_MAT_ID:
+            // The activations are [n_embd, n_used or 1, n_tokens]. With one token, the reshape that adds dim 1 matches that dim first.
+            if (m_node_dynamic_dims[node->src[1]] == 1 && node->src[1]->ne[1] == 1 && node->src[1]->ne[2] == 1) {
+                m_node_dynamic_dims[node->src[1]] = 2;
+            }
             m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]];
             break;
         case GGML_OP_CPY:

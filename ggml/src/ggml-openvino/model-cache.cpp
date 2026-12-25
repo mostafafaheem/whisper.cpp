@@ -452,7 +452,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 28 leaves MoE experts without a zero point unfused on GPU.
     // Version 29 reshapes the flash attention output again when a reshape returns it to its shape (Qwen3.5 attention gate).
     // Version 30 slices the SSM_SCAN state rows at runtime (several sequence counts with one graph).
-    h = fnv1a_u64(h, 30);
+    // Version 31 reads a K cache of several streams as K, not as a transposed V cache, when fewer cells are attended than each stream holds.
+    h = fnv1a_u64(h, 31);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");
@@ -498,6 +499,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         h = fnv1a_u64(h, ggml_openvino_npu_gdn_uses_plugin_compiler() ? 1u : 0u);
     }
     if (has_moe && ggml_openvino_is_npu()) {
+        // The prefill graph compiles with NPUW_FUNCALL_ASYNC=NO or with the default.
+        h = fnv1a_u64(h, ggml_openvino_npu_moe_prefill_async_off() ? 1u : 0u);
         // NPUW compiles the routed experts for this many prefill tokens per call.
         h = fnv1a_u64(h, static_cast<uint64_t>(ggml_openvino_npu_moe_token_chunk()));
     }

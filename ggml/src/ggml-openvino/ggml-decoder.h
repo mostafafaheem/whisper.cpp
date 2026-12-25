@@ -36,6 +36,8 @@ struct ModelParams {
     bool has_rs_rollback = false;
     bool mixed_rope_params = false;
     bool is_cacheless_attn = false;
+    // rows of the last node of a cacheless graph: with pooling, the length of the pooling index (cls)
+    int cacheless_output_rows = -1;
     bool is_dynamic_vision = false;
     // the graph writes a transposed V cache (`-fa off`: one value element per row, tokens along the row)
     bool v_trans = false;
@@ -75,7 +77,8 @@ struct ModelParams {
 
     bool can_reuse_statically(const ModelParams & other) const {
         return same_rope_params(other) && ctx == other.ctx && n_rs_slots == other.n_rs_slots &&
-               has_rs_rollback == other.has_rs_rollback && swa_layers == other.swa_layers;
+               has_rs_rollback == other.has_rs_rollback && swa_layers == other.swa_layers &&
+               cacheless_output_rows == other.cacheless_output_rows;
     }
 
     bool kv_buffer_changed(const ModelParams & other) const { return kv_buffer_ctx_id != other.kv_buffer_ctx_id; }
@@ -529,6 +532,9 @@ public:
     void update_io(ggml_cgraph * cgraph);
     bool is_bound_to(const ggml_cgraph * cgraph) const;
 
+    // An activation from another backend holds n_tokens in a shape with no dynamic dim.
+    bool has_fixed_split_input(int64_t n_tokens) const;
+
     // Can this decoder run a graph with n_tokens tokens? The dynamic dims are read from the shapes. With one token and
     // one KV head, the head dim and the token dim have the same size and stride (MLA's reshape_3d(kv, n, 1, n_tokens)).
     bool can_run_tokens(int n_tokens) const { return !m_token_dim_ambiguous || n_tokens == 1; }
@@ -867,6 +873,9 @@ private:
     // True if tensor is the inp->s_copy index leaf gathered by a recurrent state cache GET_ROWS
     // (possibly through a VIEW), so it gets a dynamic [1,1,1,-1] graph-input shape.
     bool is_s_copy_leaf(const ggml_tensor * tensor) const;
+
+    // An operand of an elementwise op that another backend computed for this split (not a weight, a graph input or a node of m_cgraph).
+    bool is_split_activation_input(const ggml_tensor * tensor, const ggml_tensor * op) const;
 
     // Infer and propagate dynamic-dimension indices for all tensors in the GGML graph.
     void compute_node_dynamic_dims();

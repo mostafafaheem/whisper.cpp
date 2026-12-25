@@ -116,7 +116,6 @@ struct whisper_params {
     std::string model                  = "models/ggml-base.en.bin";
     std::string response_format        = json_format;
     std::string tdrz_speaker_turn      = " [SPEAKER_TURN]"; // TODO: set from command line
-    std::string openvino_encode_device = "CPU";
     std::string dtw                    = "";
 
     // Voice Activity Detection (VAD) parameters
@@ -165,7 +164,6 @@ void whisper_print_usage(int /*argc*/, char ** argv, const whisper_params & para
     fprintf(stderr, "             --prompt PROMPT             [%-7s] initial prompt\n",                                 params.prompt.c_str());
     fprintf(stderr, "             --carry-initial-prompt      [%-7s] always prepend initial prompt\n",                  params.carry_initial_prompt ? "true" : "false");
     fprintf(stderr, "  -m FNAME,  --model FNAME               [%-7s] model path\n",                                     params.model.c_str());
-    fprintf(stderr, "  -oved D,   --ov-e-device DNAME         [%-7s] the OpenVINO device used for encode inference\n",  params.openvino_encode_device.c_str());
     // server params
     fprintf(stderr, "  -dtw MODEL --dtw MODEL                 [%-7s] compute token-level timestamps\n",                          params.dtw.c_str());
     fprintf(stderr, "  --host HOST,                           [%-7s] Hostname/ip-adress for the server, or a unix socket path ending in .sock\n", sparams.hostname.c_str());
@@ -237,7 +235,6 @@ bool whisper_params_parse(int argc, char ** argv, whisper_params & params, serve
         else if (                   arg == "--prompt")                    { params.prompt                    = argv[++i]; }
         else if (                   arg == "--carry-initial-prompt")      { params.carry_initial_prompt      = true; }
         else if (arg == "-m"     || arg == "--model")                     { params.model                     = argv[++i]; }
-        else if (arg == "-oved"  || arg == "--ov-e-device")               { params.openvino_encode_device    = argv[++i]; }
         else if (arg == "-dtw"   || arg == "--dtw")                       { params.dtw                       = argv[++i]; }
         else if (arg == "-ng"    || arg == "--no-gpu")                    { params.use_gpu                   = false; }
         else if (arg == "-dev"   || arg == "--device")                    { params.gpu_device                = std::stoi(argv[++i]); }
@@ -735,8 +732,6 @@ int main(int argc, char ** argv) {
         return 3;
     }
 
-    // initialize openvino encoder. this has no effect on whisper.cpp builds that don't have OpenVINO configured
-    whisper_ctx_init_openvino_encoder(ctx, nullptr, params.openvino_encode_device.c_str(), nullptr);
     state.store(SERVER_STATE_READY);
 
 
@@ -1215,9 +1210,6 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "error: model init  failed, no model loaded must exit\n");
             exit(1);
         }
-
-        // initialize openvino encoder. this has no effect on whisper.cpp builds that don't have OpenVINO configured
-        whisper_ctx_init_openvino_encoder(ctx, nullptr, params.openvino_encode_device.c_str(), nullptr);
 
         state.store(SERVER_STATE_READY);
         const std::string success = "Load was successful!";

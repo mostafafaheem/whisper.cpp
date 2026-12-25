@@ -44,10 +44,6 @@ if (WHISPER_COREML)
     endif()
 endif()
 
-if (WHISPER_OPENVINO)
-    find_package(OpenVINO REQUIRED COMPONENTS Runtime)
-endif()
-
 if (WHISPER_VITISAI)
     find_package(FlexmlRT REQUIRED)
 
@@ -137,25 +133,6 @@ if (WHISPER_COREML)
     install(TARGETS ${TARGET} LIBRARY)
 endif()
 
-if (WHISPER_OPENVINO)
-    set(TARGET whisper.openvino)
-
-    add_library(${TARGET} OBJECT
-        openvino/whisper-openvino-encoder.h
-        openvino/whisper-openvino-encoder.cpp
-        )
-
-    target_include_directories(${TARGET} PUBLIC
-        .
-        )
-
-    set_property(TARGET ${TARGET} PROPERTY POSITION_INDEPENDENT_CODE ON)
-    set(WHISPER_EXTRA_FLAGS ${WHISPER_EXTRA_FLAGS} -DWHISPER_USE_OPENVINO)
-
-    target_link_libraries(${TARGET} PRIVATE ggml openvino::runtime)
-    set_target_properties(${TARGET} PROPERTIES FOLDER "libs")
-endif()
-
 if (WHISPER_VITISAI)
     set(TARGET whisper.vitisai)
 
@@ -237,10 +214,6 @@ target_link_libraries(whisper PUBLIC ggml Threads::Threads)
 
 if (WHISPER_COREML)
     target_link_libraries(whisper PRIVATE whisper.coreml)
-endif()
-
-if (WHISPER_OPENVINO)
-    target_link_libraries(whisper PRIVATE whisper.openvino)
 endif()
 
 if (WHISPER_VITISAI)

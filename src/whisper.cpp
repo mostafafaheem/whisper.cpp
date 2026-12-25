@@ -13,10 +13,6 @@
 
 #include "aneforge/whisper-aneforge.h"
 
-#ifdef WHISPER_USE_OPENVINO
-#include "openvino/whisper-openvino-encoder.h"
-#endif
-
 #ifdef WHISPER_USE_VITISAI
 #include "vitisai/whisper-vitisai-encoder.h"
 #endif
@@ -883,10 +879,6 @@ struct whisper_state {
 
     whisper_aneforge_context * ctx_aneforge = nullptr;
 
-#ifdef WHISPER_USE_OPENVINO
-    whisper_openvino_context * ctx_openvino = nullptr;
-#endif
-
 #ifdef WHISPER_USE_VITISAI
     whisper_vitisai_context * ctx_vitisai = nullptr;
 #endif
@@ -959,7 +951,8 @@ static bool whisper_kv_cache_init(
                            ggml_type   wtype,
                              int64_t   n_text_state,
                              int64_t   n_text_layer,
-                                 int   n_ctx) {
+                                 int   n_ctx,
+                          const char * name) {
     const int64_t n_mem      = n_text_layer*n_ctx;
     const int64_t n_elements = n_text_state*n_mem;
 
@@ -986,6 +979,11 @@ static bool whisper_kv_cache_init(
 
     cache.k = ggml_new_tensor_1d(ctx, wtype, n_elements);
     cache.v = ggml_new_tensor_1d(ctx, wtype, n_elements);
+
+    if (name) {
+        ggml_format_name(cache.k, "%s_k", name);
+        ggml_format_name(cache.v, "%s_v", name);
+    }
 
     cache.buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
     if (!cache.buffer) {
@@ -1991,12 +1989,6 @@ static bool whisper_encode_external(const whisper_state & wstate) {
     const bool use_coreml = wstate.ctx_coreml != nullptr;
 #endif
 
-#ifndef WHISPER_USE_OPENVINO
-    const bool use_openvino = false;
-#else
-    const bool use_openvino = wstate.ctx_openvino != nullptr;
-#endif
-
 #ifndef WHISPER_USE_VITISAI
     const bool use_vitisai = false;
 #else
@@ -2005,7 +1997,7 @@ static bool whisper_encode_external(const whisper_state & wstate) {
 
     const bool use_aneforge = wstate.ctx_aneforge != nullptr;
 
-    return use_coreml || use_openvino || use_vitisai || use_aneforge;
+    return use_coreml || use_vitisai || use_aneforge;
 }
 
 static bool whisper_cross_external(const whisper_state & wstate) {
@@ -2349,9 +2341,7 @@ static struct ggml_cgraph * whisper_build_graph_cross(
                 layer.cross_attn_k_w,
                 cur);
 
-#ifndef GGML_USE_OPENVINO // scaling is handled internally in OpenVINO backend
         Kcross = ggml_scale(ctx0, Kcross, Kscale);
-#endif
 
         struct ggml_tensor * Vcross = ggml_mul_mat(ctx0,
                 layer.cross_attn_v_w,
@@ -2476,8 +2466,6 @@ static bool whisper_encode_internal(
                 } else if (!whisper_vitisai_encode(wstate.ctx_vitisai, mel, wstate.embd_enc)) {
                     return false;
                 }
-#elif defined(WHISPER_USE_OPENVINO)
-                whisper_openvino_encode(wstate.ctx_openvino, mel, wstate.embd_enc);
 #endif
             }
         }
@@ -3429,31 +3417,6 @@ static std::string whisper_get_vitisai_path_encoder_cache(std::string path_bin) 
 }
 #endif
 
-#ifdef WHISPER_USE_OPENVINO
-// replace .bin with-encoder-openvino.xml
-static std::string whisper_openvino_get_path_encoder(std::string path_bin) {
-    auto pos = path_bin.rfind('.');
-    if (pos != std::string::npos) {
-        path_bin = path_bin.substr(0, pos);
-    }
-
-    path_bin += "-encoder-openvino.xml";
-
-    return path_bin;
-}
-
-static std::string whisper_openvino_get_path_cache(std::string path_bin) {
-    auto pos = path_bin.rfind('.');
-    if (pos != std::string::npos) {
-        path_bin = path_bin.substr(0, pos);
-    }
-
-    path_bin += "-encoder-openvino-cache";
-
-    return path_bin;
-}
-#endif
-
 struct whisper_state * whisper_init_state(whisper_context * ctx) {
     whisper_state * state = new whisper_state;
 
@@ -3475,7 +3438,8 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
     if (!whisper_kv_cache_init(state->kv_self, state->backends[0], ctx->itype,
                 ctx->model.hparams.n_text_state,
                 ctx->model.hparams.n_text_layer,
-                GGML_PAD(ctx->model.hparams.n_text_ctx, 256))) {
+                GGML_PAD(ctx->model.hparams.n_text_ctx, 256),
+                "cache_self")) {
         WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for self-attention cache\n", __func__);
         whisper_free_state(state);
         return nullptr;
@@ -3489,7 +3453,8 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
     if (!whisper_kv_cache_init(state->kv_cross, state->backends[0], ctx->itype,
                 ctx->model.hparams.n_text_state,
                 ctx->model.hparams.n_text_layer,
-                GGML_PAD(ctx->model.hparams.n_audio_ctx, 256))) {
+                GGML_PAD(ctx->model.hparams.n_audio_ctx, 256),
+                "cache_cross")) {
         WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for cross-attention cache\n", __func__);
         whisper_free_state(state);
         return nullptr;
@@ -3503,7 +3468,8 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
     if (!whisper_kv_cache_init(state->kv_pad, state->backends[0], ctx->itype,
                 ctx->model.hparams.n_audio_state,
                 1,
-                GGML_PAD(ctx->model.hparams.n_audio_ctx, 256))) {
+                GGML_PAD(ctx->model.hparams.n_audio_ctx, 256),
+                "kv_pad")) {
         WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for self-attention cache\n", __func__);
         whisper_free_state(state);
         return nullptr;
@@ -3657,65 +3623,6 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
     }
 
     return state;
-}
-
-int whisper_ctx_init_openvino_encoder_with_state(
-        struct whisper_context * ctx,
-          struct whisper_state * state,
-                    const char * model_path,
-                    const char * device,
-                    const char * cache_dir) {
-#ifndef WHISPER_USE_OPENVINO
-    (void)(ctx);
-    (void)(state);
-    (void)(model_path);
-    (void)(device);
-    (void)(cache_dir);
-
-    return 1;
-#else
-    if (!model_path && ctx->path_model.empty()) {
-        WHISPER_LOG_ERROR("%s: model_path is nullptr, and ctx has no model_path set.\n", __func__);
-        return 1;
-    }
-
-    std::string path_encoder;
-    if (!model_path) {
-        //if model_path is not set, attempt to find it in the same directory as ggml-<model>.bin model
-        path_encoder = whisper_openvino_get_path_encoder(ctx->path_model);
-    } else {
-        path_encoder = model_path;
-    }
-
-    std::string path_cache;
-    if (!cache_dir) {
-        //if cache_dir is not set, set it as a dir residing next to ggml-<model>.bin
-        path_cache = whisper_openvino_get_path_cache(ctx->path_model);
-    } else {
-        path_cache = cache_dir;
-    }
-
-    WHISPER_LOG_INFO("%s: loading OpenVINO model from '%s'\n", __func__, path_encoder.c_str());
-    WHISPER_LOG_INFO("%s: first run on a device may take a while ...\n", __func__);
-
-    state->ctx_openvino = whisper_openvino_init(path_encoder.c_str(), device, path_cache.c_str());
-    if (!state->ctx_openvino) {
-        WHISPER_LOG_ERROR("%s: failed to init OpenVINO encoder from '%s'\n", __func__, path_encoder.c_str());
-        return 1;
-    } else {
-        WHISPER_LOG_INFO("%s: OpenVINO model loaded\n", __func__);
-    }
-
-    return 0;
-#endif
-}
-
-int whisper_ctx_init_openvino_encoder(
-        struct whisper_context * ctx,
-                    const char * model_path,
-                    const char * device,
-                    const char * cache_dir) {
-    return whisper_ctx_init_openvino_encoder_with_state(ctx, ctx->state, model_path, device, cache_dir);
 }
 
 struct whisper_context_params whisper_context_default_params() {
@@ -3949,13 +3856,6 @@ void whisper_free_state(struct whisper_state * state) {
             whisper_aneforge_free(state->ctx_aneforge);
             state->ctx_aneforge = nullptr;
         }
-
-#ifdef WHISPER_USE_OPENVINO
-        if (state->ctx_openvino != nullptr) {
-            whisper_openvino_free(state->ctx_openvino);
-            state->ctx_openvino = nullptr;
-        }
-#endif
 
 #ifdef WHISPER_USE_VITISAI
         if (state->ctx_vitisai != nullptr) {
@@ -4462,14 +4362,6 @@ static int whisper_has_coreml(void) {
 #endif
 }
 
-static int whisper_has_openvino(void) {
-#ifdef WHISPER_USE_OPENVINO
-    return 1;
-#else
-    return 0;
-#endif
-}
-
 static int whisper_has_vitisai(void) {
 #ifdef WHISPER_USE_VITISAI
     return 1;
@@ -4485,7 +4377,6 @@ const char * whisper_print_system_info(void) {
     s += "WHISPER : ";
     s += "VITISAI = "   + std::to_string(whisper_has_vitisai())    + " | ";
     s += "COREML = "    + std::to_string(whisper_has_coreml())     + " | ";
-    s += "OPENVINO = "  + std::to_string(whisper_has_openvino())   + " | ";
 
     for (size_t i = 0; i < ggml_backend_reg_count(); i++) {
         auto * reg = ggml_backend_reg_get(i);
@@ -7333,13 +7224,15 @@ int whisper_full_with_state(
                     if (!whisper_kv_cache_init(state->kv_self, state->backends[0], ctx->itype,
                                 ctx->model.hparams.n_text_state,
                                 ctx->model.hparams.n_text_layer,
-                                n_ctx*factor)) {
+                                n_ctx*factor,
+                                "cache_self")) {
                         WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for self-attention cache\n", __func__);
                         // Re-init the kv cache to its initial state as we freed it above.
                         if (!whisper_kv_cache_init(state->kv_self, state->backends[0], ctx->itype,
                                     ctx->model.hparams.n_text_state,
                                     ctx->model.hparams.n_text_layer,
-                                    n_ctx)) {
+                                    n_ctx,
+                                    "cache_self")) {
                             WHISPER_LOG_ERROR("%s: failed to restore the default KV cache\n", __func__);
                         }
                         return -7;

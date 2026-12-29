@@ -441,6 +441,18 @@ public:
     // True if the KV cache is an input of this graph in the 4-D layout (see is_kvcache_4d)
     bool is_kvcache_4d_input(const ggml_tensor * cache) const { return m_kvcache_4d.count(cache) != 0; }
 
+    // True if the view is the K or the V of an attention that reads the rows of one layer straight from whisper's flat KV buffer (see find_flat_kv_rows). The view is then a model input of shape [1, rows, n_head, head_size], bound over the rows of the buffer.
+    bool is_flat_kv_read(const ggml_tensor * view) const { return m_flat_kv_reads.count(view) != 0; }
+
+    // True if such a view is read in attention layout instead, [1, n_head, rows, head_size]: the graph does not write its buffer, so the model input is the copy that the backend keeps in that layout (ggml_openvino_kv_heads_tensor).
+    bool is_flat_kv_heads_read(const ggml_tensor * view) const { return m_flat_kv_heads.count(view) != 0; }
+
+    // Can the backend keep a copy of the rows of this flat KV buffer in attention layout?
+    static bool can_keep_kv_heads(const ggml_tensor * buf);
+
+    // True if the node is a CPY that writes new rows into whisper's flat KV buffer (see find_flat_kv_rows). The model output is then these rows alone, bound over the rows of the buffer.
+    bool is_flat_kv_write(const ggml_tensor * node) const { return m_flat_kv_writes.count(node) != 0; }
+
     // True if each row of the KV cache holds one token. With `-fa off`, llama.cpp keeps the V cache transposed
     // and writes it one element per row, so its first rows do not hold the first tokens.
     bool is_kvcache_token_rows(const ggml_tensor * cache) const;
@@ -650,6 +662,14 @@ public:
                op->src[0]->ne[1] == tensor->ne[1] && op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1;
     }
 
+    // per-token attention scale [1, 1, n_tokens] of Llama 4 and Ministral 3 (build_inp_attn_scale in llama-graph.cpp), multiplied with Q [head_dim, n_head, n_tokens]. The name tells it apart from a scalar input when there is one token
+    static bool is_inp_attn_scale(const ggml_tensor * tensor, const ggml_tensor * op) {
+        return tensor && op->op == GGML_OP_MUL && tensor == op->src[1] && tensor->op == GGML_OP_NONE &&
+               (tensor->flags & GGML_TENSOR_FLAG_INPUT) && tensor->type == GGML_TYPE_F32 && tensor->ne[0] == 1 &&
+               tensor->ne[1] == 1 && tensor->ne[3] == 1 && op->src[0]->ne[2] == tensor->ne[2] &&
+               std::strstr(tensor->name, "inp_attn_scale") != nullptr && !is_inp_scale_rows(tensor, op);
+    }
+
     // ROPE frequency factors that are a weight (a leaf). Factors computed in the graph stay a regular input.
     static bool is_rope_freqs_weight(const ggml_tensor * tensor, const ggml_tensor * op) {
         return op->op == GGML_OP_ROPE && tensor == op->src[2] && tensor->op == GGML_OP_NONE;
@@ -746,6 +766,12 @@ public:
         const ggml_tensor * base = tensor->view_src != nullptr ? tensor->view_src : tensor;
         return base->type == tensor->type &&
                (strncmp(base->name, "cache_k_l", 9) == 0 || strncmp(base->name, "cache_v_l", 9) == 0);
+    }
+
+    // A view of an attention KV cache (cache_k_l<N>, cache_v_l<N>, also with an SWA tag), not of a recurrent state.
+    static bool is_attn_kvcache_view(const ggml_tensor * tensor) {
+        const ggml_tensor * root = tensor->view_src != nullptr ? tensor->view_src : tensor;
+        return strncmp(root->name, "cache_", 6) == 0 && is_kvcache(root, nullptr);
     }
 
     static bool is_kvcache(const ggml_tensor * tensor, const ggml_tensor * op) {
@@ -864,6 +890,7 @@ public:
 
 private:
     void set_input_output();
+    void find_flat_kv_rows();
     int compute_op_case(const ggml_tensor * node) const;
     bool is_gdn_out_prescaled(const ggml_tensor * gdn) const;
     bool node_is_used_as_src(const int node_idx);
@@ -883,6 +910,8 @@ private:
     void validate_cgraph() const;
 
     ggml_cgraph * m_cgraph = nullptr;
+    // the tensors of m_cgraph that this decoder points at, for is_bound_to()
+    std::vector<const ggml_tensor *> m_graph_tensors;
     // static decoders only: the first node of m_cgraph that has a tensor as a source
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> m_first_user;
     void build_first_user();
@@ -900,6 +929,16 @@ private:
     std::vector<NodeInfo> m_node_info_list;
     std::map<ggml_tensor *, int> m_node_dynamic_dims;
     std::set<const ggml_tensor *> m_kvcache_4d;
+    // whisper's flat KV buffers that this graph reads and writes by rows, see find_flat_kv_rows()
+    std::set<const ggml_tensor *> m_flat_kv_bufs;
+    // the K and V views of the attentions that read them
+    std::set<const ggml_tensor *> m_flat_kv_reads;
+    // those of them that are read in attention layout
+    std::set<const ggml_tensor *> m_flat_kv_heads;
+    // the CPYs that write them, each with the read views that get its rows (none if no attention of the graph reads them)
+    std::map<const ggml_tensor *, std::vector<const ggml_tensor *>> m_flat_kv_writes;
+    // those of them whose rows a later CPY of the graph replaces, which are no model outputs
+    std::set<const ggml_tensor *> m_flat_kv_overwritten;
     // The expert-plane VIEWs and inner ADDs of the expert sums that translate_moe_tiled replaces. They are not
     // used, and are translated as pass-throughs: building them can fail, e.g. a VIEW of the last layer whose row
     // count (the output rows) differs from the one its static shape was derived with.

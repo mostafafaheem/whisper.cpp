@@ -137,11 +137,26 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
         v = reshape_flat_kv(v, offset, nb1, n_head, n_state_head, attention_size);
     }
 
+    // op_case 4 needs nothing here: K and V are inputs in attention layout already, [1, n_head, n_kv, head_size].
+    if (op_case == 3) {
+        // whisper: K and V are the rows of one layer, [1, n_kv, n_head, head_size] (see GgmlOvDecoder::find_flat_kv_rows)
+        auto perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
+        k = std::make_shared<ov::op::v1::Transpose>(k, perm);
+        v = std::make_shared<ov::op::v1::Transpose>(v, perm);
+    }
+
     float * params = reinterpret_cast<float *>(context.get_output_op_params());
     float scale = params[0];
     const float logit_softcap = params[2];
 
     auto q = std::make_shared<ov::op::v0::Convert>(q_f32, ov::element::f16);
+    // a BF16 KV cache is converted to f16 like Q, as an f32 cache is by llama: values above 65504 become inf
+    if (k.get_element_type() == ov::element::bf16) {
+        k = std::make_shared<ov::op::v0::Convert>(k, ov::element::f16);
+    }
+    if (v.get_element_type() == ov::element::bf16) {
+        v = std::make_shared<ov::op::v0::Convert>(v, ov::element::f16);
+    }
     auto scale_node = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<float>{scale});
 
     ov::Output<ov::Node> res;

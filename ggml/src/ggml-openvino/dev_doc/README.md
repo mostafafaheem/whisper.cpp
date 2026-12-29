@@ -103,7 +103,7 @@ Notes:
 - A device workaround names the plugin defect that it covers. Keep its opt-out variable next to its registration in `pass_registry/<device>.cpp`. `openvino/pass_registry/pipeline.h` states this rule and the pass order.
 - NPU compile properties are not passes. `device/npu_config.cpp` builds them.
 - The backend checks the value of each variable in `env_vars[]` at start. Another `GGML_OPENVINO_*` name gives a warning. Document a user variable in [OPENVINO.md](../../../../docs/backend/OPENVINO.md#configuration) and a developer variable in [OpenVINO-ENV-VARS.md](OpenVINO-ENV-VARS.md).
-- A setting that changes the converted or compiled graph must be part of the cache key, and a translation change can need a new fingerprint version. See [Cache key](#cache-key).
+- A setting that changes the converted or compiled graph must be part of the cache key. See [Cache key](#cache-key).
 - A GPU plugin with the replay fusion pass matches the replay graph. After a change of that graph, check with such a plugin that the fusion still works: [Testing and profiling](QWEN-MTP.md#testing-and-profiling).
 
 ## Source layout
@@ -215,19 +215,22 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 ### In-process caches
 
 - Each backend context keeps its decoders and infer requests by `graph_key` (`utils.h`).
-- `graph_key` holds the node and leaf counts, the names of the first and last nodes, a hash of all node and leaf names, and markers: F32 MatMul precision guards, sampler rows, output flags, weight allocation IDs, the shapes of inputs that another graph of a split model computes or that the scheduler copies (`split_input_<name>`), and the input shapes of static or unqualified image graphs.
-- On the dynamic path, the key omits the token dimension of external embedding inputs and of the inputs that come from another part of a split model. A one-token graph of a split model takes the key of the prompt graph. See [Split graphs](#split-graphs-cpu-layers).
+- `graph_key` holds the node and leaf counts, the names of the first and last nodes, a hash of all node and leaf names, a hash of the operator parameters that do not change with the batch (`ggml_openvino_n_constant_op_params()`), and markers: F32 MatMul precision guards, sampler rows, output flags, weight allocation IDs, flat Whisper KV buffers outside the OpenVINO buffer type or in device memory, the shapes of inputs that another graph computes or that the scheduler copies (`split_input_<name>`), and the input shapes of static or unqualified image graphs.
+- On the dynamic path, the key omits the token dimension of external embedding inputs that the decoder marks dynamic and of the inputs that come from another part of a split model. A one-token graph of a split model takes the key of the prompt graph. See [Split graphs](#split-graphs-cpu-layers).
+- A new value of a constant operator parameter, for example another scale of a LoRA adapter, compiles the model again. The cache keeps at most four models that differ only in these parameters (`max_graphs_other_params`).
 - `graph_key` does not hold the other external inputs. `GGML_OPENVINO_FULL_GRAPH_KEY=1` adds them, for two graphs that could share a key ([In-process graph cache](OpenVINO-ENV-VARS.md#in-process-graph-cache)).
 - On a miss, the dynamic path looks up the shared compiled-model cache of the process. Its key is the fingerprint when a cache directory is set, otherwise `compiled_graph_key()`: topology, layouts, op parameters, constant extra inputs and weight allocation IDs.
 
 ### Cache entries
 
 ```text
-<dir>/<fingerprint>.blob           compiled model: CPU and GPU blobs hold their weights, NPU blobs are weightless
-<dir>/<fingerprint>.manifest       fingerprint, OpenVINO build, one line per weight, input and output port names
-<dir>/<a>-<b>.weights.bin          NPU: weights file shared by the weightless blobs (<a>, <b>: fingerprints)
-<dir>/<a>-<b>.weights.bin.meta     NPU: size record with a content hash, written after the weights file
+<dir>/<version>/<fingerprint>.blob           compiled model: CPU and GPU blobs hold their weights, NPU blobs are weightless
+<dir>/<version>/<fingerprint>.manifest       fingerprint, OpenVINO build, one line per weight, input and output port names
+<dir>/<version>/<a>-<b>.weights.bin          NPU: weights file shared by the weightless blobs (<a>, <b>: fingerprints)
+<dir>/<version>/<a>-<b>.weights.bin.meta     NPU: size record with a content hash, written after the weights file
 ```
+
+- `<version>` is a hash of the backend's source files and the OpenVINO version. When this subdirectory has no blob yet and `<dir>` holds cached models of other versions, the backend logs a message with their size before it compiles. It does not delete them. This message and the one for a missing cached model use the error level, because `llama-cli` hides warnings by default.
 
 - CPU and GPU: each blob holds its weights, so it can approach the model size for each compiled graph. Import still reads the blob and initializes the device.
 - NPU: weightless blobs plus one shared weights file. Graphs without a KV cache (cacheless graphs) compile without NPUW, so the NPU does not cache them.
@@ -241,7 +244,7 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 
 ### Cache key
 
-- `ggml_openvino_model_fingerprint()` (`model-cache.cpp`) hashes a version number, the graph signature, the raw values of `cache_settings[]`, a few more variables, the topology and output flags, the weights (source identity), the device, the model parameters, `extra_cfg` and the OpenVINO version.
+- `ggml_openvino_model_fingerprint()` (`model-cache.cpp`) hashes the backend's source files, the graph signature, the raw values of `cache_settings[]`, a few more variables, the topology and output flags, the weights (source identity), the device, the model parameters, `extra_cfg` and the OpenVINO version.
 - `cache_settings[]` (`model-cache.cpp`) lists the variables whose raw value is part of the key, including set versus unset.
 - `ggml_openvino_model_cache_extra_cfg()` (`utils.cpp`) adds effective values, for example of `GGML_OPENVINO_ENABLE_KV_4D` and of `GGML_OPENVINO_ROPE_SINCOS` (its default depends on the device). On the NPU it also adds the weight layout of `GGML_OPENVINO_NPU_REQUANT_POLICY` and whether `Q8_0` weights stay 8-bit.
 - The fingerprint also holds whether `GGML_OPENVINO_PROFILING` is `2` or more, the value of `GGML_OPENVINO_DEBUG_NODE` and, on GPU, `GGML_OPENVINO_MOE_OP=0` and `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1`.
@@ -249,7 +252,8 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 - For NPU graphs with `GATED_DELTA_NET`, it also holds the GDN q pre-scale factor (`GGML_OPENVINO_GDN_Q_SCALE`, `0` when off). It also holds whether the backend selects the `PLUGIN` compiler for the graph, which it does when neither `GGML_OPENVINO_NPU_COMPILER_TYPE` nor `NPU_COMPILER_TYPE` in `GGML_OPENVINO_NPU_CONFIG` sets the compiler type.
 - NPU static graphs also mix `static_cache_base_extra()` (`utils.cpp`) into the key: `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT`, the `GGML_OPENVINO_KV_SLICE` window base, head-major KV (`GGML_OPENVINO_NPU_KV_ON_DEMAND`), KV-only prefill, the weightless weights bank, `GGML_OPENVINO_NPU_CONFIG` and the other NPU property variables, and `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` when set. Decode graphs also hold whether `NPUW_UNFOLD_IREQS` is set (`GGML_OPENVINO_NPU_DECODE_UNFOLD`).
 - Rule: a setting that changes the converted or compiled graph goes into `cache_settings[]` (raw value) or `extra_cfg` (effective value). Otherwise a run with another value imports a wrong blob.
-- Rule: a translation change that makes old blobs wrong for the same key increases the version in `ggml_openvino_model_fingerprint()`. Add a comment line that names the change, as the existing lines do.
+- CMake computes the hash of the source files (`CMakeLists.txt`), and the build runs CMake again when one of them changes. A change in any `.cpp`, `.h` or `.hpp` file of the backend, also in a comment, gives new keys. So the backend does not use a blob that an older version of these files converted, and there is no cache version to increase. The hash does not cover code outside the backend directory, for example ggml or the graph code of llama.cpp.
+- The key holds the operator parameters that do not change with the batch, for example a scale (LoRA adapter), a norm epsilon or the RoPE settings. `ggml_openvino_n_constant_op_params()` (`model-cache.cpp`) lists the exceptions, for example the offset of a `VIEW`. A new operator whose parameters change with the batch needs an entry there, or each batch compiles the model again.
 
 ### Cache-only mode
 
@@ -262,9 +266,10 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 
 ### Source file identity
 
-- Cache entries are identified by file identity, size, modification and change timestamps, tensor offsets, graph structure, settings and OpenVINO version. The backend does not read the weight bytes to identify them.
+- Cache entries are identified by file identity, size, modification and change timestamps, tensor offsets, graph structure, settings, backend sources and OpenVINO version. The backend does not read the weight bytes to identify them.
 - Linux uses device and inode; Windows uses volume serial and file index.
 - A weight outside a file mapping (for example with non-mmap loading) has no file identity. A hash of its first and last 4 KiB identifies it.
+- The backend identifies a weight when it is uploaded, also when its buffer is marked as weights only after the upload (whisper.cpp). A weight that was uploaded in parts before that is identified at its first use.
 - In cache-only mode, only small weights (up to 64 MiB) may be outside a file mapping, for example the Bonsai 2 Hadamard matrix that the loader builds in memory. A larger one stops the backend with a hint to use `--load-mode mmap`.
 
 ### Import limits
@@ -292,6 +297,7 @@ Five variables control how the backend binds the attention KV cache. Their value
 - It is on by default. `GGML_OPENVINO_ENABLE_KV_4D=0` turns it off. The GPU plugin updates the 4-D cache in place ([openvino#37569](https://github.com/openvinotoolkit/openvino/pull/37569)).
 - The current eligibility covers one physical stream, including unified KV. It also needs a dynamic, stateless graph that is not split (`GgmlOvDecoder::is_kvcache_4d()`).
 - `-fa off` (transposed V cache) and soft-capped attention (Gemma 2) keep the full-cache layout.
+- An f32 or bf16 cache keeps the sliced layout: the GPU plugin updates only an f16 or 8-bit cache in place. Attention reads a bf16 cache as f16, so values above 65504 become inf.
 - A KV cache read by several layers (Gemma 4 KV sharing) keeps the full-cache layout. The GPU plugin does not read it in place in the 4-D layout, and runs the attention of those layers on its reference SDPA, which is much slower.
 - Explicit split multi-slot KV keeps the full-cache path and can be much slower, even with only one active slot. Unified KV (`--kv-unified`) enables the in-place attention update for multi-slot GPU serving.
 - It does not change recurrent cache handling.
@@ -320,6 +326,15 @@ Five variables control how the backend binds the attention KV cache. Their value
 - `1`: power-of-two windows when the graph input has more than 16 tokens, and coarser aligned steps for smaller batches. The step starts at 256 rows and doubles whenever the width reaches eight times the current step.
 - Example: at 33,024 GGML rows, the added rounding can expand attention to 40,960 rows for decode or 65,536 for a larger prefill input, subject to the context cap.
 - Added mask columns contain negative infinity.
+
+### Whisper KV cache
+
+- whisper.cpp keeps the K of all layers in one flat 1-D buffer, and the V in another one. A layer writes its new rows with a `CPY` and reads its rows as the K or V of a `FLASH_ATTN_EXT`.
+- On the dynamic stateless path, the backend binds only these rows, not the whole buffer (`GgmlOvDecoder::find_flat_kv_rows()`). A read is a model input bound over the rows of the layer (`kv_rows_n<i>`). A write is a model output that holds the new rows alone, bound over their place in the buffer (`kv_write_n<i>`). The host fills in the row indices. The encoder writes the rows of every layer to the same place, so only its last write is a model output.
+- The decoder graph only reads the cross-attention K and V. The backend keeps a copy of them in attention layout (`kv_heads_n<i>`), and fills it again only after a write into the buffer (`ggml_openvino_kv_heads_tensor()`). The copy needs as much memory as the cross-attention cache.
+- The encoder and the cross-attention graph are compiled for one audio context length (`audio_ctx`). Each backend context keeps their models for the last four lengths (`max_graphs_reading_other` in `utils.h`).
+- On the dynamic GPU path, these buffers are in USM host memory, so that the plugin binds the rows without a copy. whisper.cpp does not name them, so `ggml_backend_openvino_buffer_init_tensor()` recognizes them by their shape.
+- Split graphs, the static path (NPU), the stateful path, and graphs that do not match this pattern use the whole buffer.
 
 ## Split graphs (CPU layers)
 

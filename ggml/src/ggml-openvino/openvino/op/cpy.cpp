@@ -61,8 +61,46 @@ static OutputVector cpy_buffer_outputs(const NodeContext & context, const Output
     return rename_outputs_with_suffix({block, updated}, context.get_name());
 }
 
+// GGML_OPENVINO_NPU_DECODE_LEAN_STATE: a state write that covers the whole cache (one slot) is the source itself
+static bool lean_state_write_is_whole(const NodeContext & context,
+                                      const ov::Output<ov::Node> & src,
+                                      const ov::Output<ov::Node> & base) {
+    return ggml_openvino_npu_decode_lean_state_enabled() && context.is_static() && !context.is_prefill() &&
+           src.get_partial_shape().is_static() && base.get_partial_shape().is_static() &&
+           src.get_shape() == base.get_shape();
+}
+
 OutputVector translate_cpy(const NodeContext & context) {
     auto op_case = context.get_op_case();
+
+    if (op_case == 7) {
+        // whisper: new rows for one layer of the flat KV buffer (see GgmlOvDecoder::find_flat_kv_rows). The first output is the rows alone, in the shape of the 1-D view they are written through; the model output is bound over their place in the buffer.
+        auto src = process_view_input_new(context, 0);
+        ov::Output<ov::Node> rows = std::make_shared<ov::op::v1::Reshape>(
+            src, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 1, 1, -1}), false);
+        if (rows.get_element_type() != context.get_output_type()) {
+            rows = std::make_shared<ov::op::v0::Convert>(rows, context.get_output_type());
+        }
+        OutputVector outputs{rows};
+        const auto & names = context.get_output_names();
+        for (size_t i = 1; i + 1 < names.size(); i += 2) {
+            // An attention of this graph reads these rows among its own, [1, n_kv, n_head, head_size]: put the new rows in, at the row whisper picked (kv_head), which with beam search is often inside the cache instead of at its end.
+            auto cache = context.get_input(names[i]);
+            const auto cache_shape = cache.get_partial_shape();
+            auto new_rows = std::make_shared<ov::op::v1::Reshape>(
+                rows,
+                ov::op::v0::Constant::create(
+                    ov::element::i64, {4},
+                    std::vector<int64_t>{1, -1, cache_shape[2].get_length(), cache_shape[3].get_length()}),
+                false);
+            auto indices = context.get_input(names[0] + "@" + names[i]);
+            auto updated = std::make_shared<ov::op::v3::ScatterUpdate>(
+                cache, indices, new_rows, ov::op::v0::Constant::create(ov::element::i64, {1}, {1}));
+            outputs.push_back(updated);
+            outputs.push_back(updated);
+        }
+        return outputs;
+    }
     auto input_shape = context.get_input_shape(0);
     auto output_shape = context.get_input_shape(1);
 
@@ -285,20 +323,26 @@ OutputVector translate_cpy(const NodeContext & context) {
                 src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
             }
 
-            auto src_len =
-                std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(src, ov::element::i64), axis,
-                                                     ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
-            auto slot_end = std::make_shared<ov::op::v1::Add>(begin, src_len);
-            auto active_slots = std::make_shared<ov::op::v8::Slice>(base, begin, slot_end, one, axis);
+            // GGML_OPENVINO_NPU_DECODE_LEAN_STATE: an update of the whole feature has no head and no tail
+            const bool lean_whole_feature = ggml_openvino_npu_decode_lean_state_enabled() && context.is_static() &&
+                                            !context.is_prefill() && feature_begin == 0 &&
+                                            feature_end == full_feature_size;
+            if (!lean_whole_feature) {
+                auto src_len = std::make_shared<ov::op::v8::Gather>(
+                    std::make_shared<ov::op::v3::ShapeOf>(src, ov::element::i64), axis,
+                    ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
+                auto slot_end = std::make_shared<ov::op::v1::Add>(begin, src_len);
+                auto active_slots = std::make_shared<ov::op::v8::Slice>(base, begin, slot_end, one, axis);
 
-            auto feature_axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {3});
-            auto feature_begin_node = ov::op::v0::Constant::create(ov::element::i64, {1}, {feature_begin});
-            auto feature_end_node = ov::op::v0::Constant::create(ov::element::i64, {1}, {feature_end});
-            auto feature_head = std::make_shared<ov::op::v8::Slice>(active_slots, zero, feature_begin_node, one,
-                                                                    feature_axis);
-            auto feature_tail = std::make_shared<ov::op::v8::Slice>(active_slots, feature_end_node, int_max, one,
-                                                                    feature_axis);
-            src = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{feature_head, src, feature_tail}, 3);
+                auto feature_axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {3});
+                auto feature_begin_node = ov::op::v0::Constant::create(ov::element::i64, {1}, {feature_begin});
+                auto feature_end_node = ov::op::v0::Constant::create(ov::element::i64, {1}, {feature_end});
+                auto feature_head = std::make_shared<ov::op::v8::Slice>(active_slots, zero, feature_begin_node, one,
+                                                                        feature_axis);
+                auto feature_tail = std::make_shared<ov::op::v8::Slice>(active_slots, feature_end_node, int_max, one,
+                                                                        feature_axis);
+                src = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{feature_head, src, feature_tail}, 3);
+            }
         } else {
             // op_case 3: gathered remainder rows already have the cache slot layout [1, 1, extra, feature]
             src = context.get_input(0);
@@ -320,6 +364,10 @@ OutputVector translate_cpy(const NodeContext & context) {
 
         if (src.get_element_type() != context.get_output_type()) {
             src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
+        }
+
+        if (lean_state_write_is_whole(context, src, base)) {
+            return rename_outputs_with_suffix({src}, context.get_name());
         }
 
         auto src_len =

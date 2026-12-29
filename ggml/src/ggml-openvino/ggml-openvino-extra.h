@@ -159,6 +159,8 @@ bool ggml_openvino_npu_fast_mask_enabled();
 bool ggml_openvino_npu_hfa_prefill_enabled();
 // the single-token decode graph selects the routed experts on the device (opt-in); prefill stays host-routed
 bool ggml_openvino_npu_moe_device_routed_enabled();
+// the static decode graph skips the one-slot recurrent state copy and reset (opt-in)
+bool ggml_openvino_npu_decode_lean_state_enabled();
 bool ggml_openvino_npu_decode_unfold_enabled();
 // Static path (NPU, or any device with GGML_OPENVINO_FORCE_STATIC): prefill only the KV-writing part of the model
 // and compute the logits with one decode step. Pays off for models whose tail layers share earlier layers' KV
@@ -427,6 +429,15 @@ ggml_openvino_tensor_extra * ggml_openvino_create_tensor_extra(const ggml_tensor
 
 // Check if a tensor's buffer uses remote (device) memory (e.g. GPU USM)
 bool ggml_openvino_buffer_is_remote(const ggml_tensor * tensor);
+
+// Check if a tensor's buffer is GPU host memory (USM host): plain memory for the host, bound by the GPU plugin without a copy
+bool ggml_openvino_buffer_is_usm_host(const ggml_tensor * tensor);
+
+// Count a write into the tensor's buffer that does not go through the buffer interface (a graph output).
+void ggml_openvino_buffer_mark_written(const ggml_tensor * tensor);
+
+// The rows of one layer of whisper's flat KV buffer in attention layout, [1, n_head, rows, head_size]. `view` is the K or V of an attention, [head_size, rows, n_head] over memory laid out as [rows][n_head][head_size]. The buffer keeps the copy and fills it again after a write into the buffer.
+ov::Tensor ggml_openvino_kv_heads_tensor(const ggml_tensor * view, const ov::element::Type & type);
 
 // Register an extra with the tensor's OpenVINO buffer context for proper lifetime management.
 // This sets tensor->extra and tracks the extra in the buffer context for cleanup.

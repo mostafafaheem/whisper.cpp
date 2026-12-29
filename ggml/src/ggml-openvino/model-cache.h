@@ -4,7 +4,7 @@
 // On NPU, GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR imports the cached prefill/decode blobs when they are
 // valid; otherwise it compiles them and exports weightless blobs plus ONE
 // <weights_fp>-<weights_fp>.weights.bin shared by every prefill/decode pair of the model (pairs differ
-// only in KV window), with a warning. Import reads the weights from that file (ov::weights_path) and NPUW
+// only in KV window), with a message. Import reads the weights from that file (ov::weights_path) and NPUW
 // deduplicates all models into one bank, so the weights are stored once on disk and resident once.
 // GGML_OPENVINO_SELF_CONTAINED_MMAP=1 additionally wraps the GGUF mmap instead of allocating the private
 // OpenVINO model buffer. This mode is import-only and fails clearly if a required blob is missing.
@@ -56,11 +56,13 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
 uint64_t ggml_openvino_source_fingerprint(const void * data, size_t size, std::vector<ggml_openvino_source_mapping> & mappings);
 uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor);
 
-// Returns the compiled-model cache directory, or empty if unset.
+// Returns the subdirectory of this version in the compiled-model cache directory, or empty if unset.
 std::string ggml_openvino_model_cache_dir();
 std::string ggml_openvino_model_cache_temp_path(const std::string & path);
 // The source manifest that an NPU weightless-bank compile publishes. Unique per process.
 std::string ggml_openvino_model_cache_source_manifest_path(const std::string & manifest_path);
+// Tells the user that a model is compiled because |dir| has no usable cached model. When |dir| has no blob yet, also reports the size of the cached models of other versions.
+void ggml_openvino_model_cache_log_miss(const std::string & dir);
 // Removes temporary files that an interrupted write left in the cache directory.
 void ggml_openvino_model_cache_remove_stale_temps(const std::string & dir);
 
@@ -71,7 +73,10 @@ bool ggml_openvino_model_cache_publish(const std::string & blob_tmp,
                                        const std::string & manifest_tmp,
                                        const std::string & manifest_path);
 
-// Hash graph structure, source weight identities, configuration, and OpenVINO version.
+// Number of leading op_params that do not change with the batch. A translator can write them into the model as constants, so they are part of the cache keys.
+size_t ggml_openvino_n_constant_op_params(const ggml_tensor * node);
+
+// Hash backend sources, graph structure, source weight identities, configuration, and OpenVINO version.
 uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
                                          const std::string & device,
                                          bool fa,

@@ -264,8 +264,7 @@ std::optional<ov::Tensor> try_make_flat_kv_slice_tensor(const std::shared_ptr<Gg
     uint8_t * ptr = static_cast<uint8_t *>(slice->base->data) + slice->byte_offset;
     return ggml_decoder->cached_kv_slice_tensor(
         name, slice->base, slice->byte_offset, buffer_ctx_id, slice->type, slice->runtime_shape, [&]() -> ov::Tensor {
-            if (!ggml_decoder->is_static() &&
-                (ggml_openvino_buffer_is_remote(slice->base) || ggml_openvino_buffer_is_usm_host(slice->base))) {
+            if (!ggml_decoder->is_static() && ggml_openvino_buffer_is_remote(slice->base)) {
                 auto remote_context = ggml_openvino_get_remote_context(ggml_decoder->device);
                 auto gpu_context = remote_context->as<ov::intel_gpu::ocl::ClContext>();
                 return gpu_context.create_tensor(slice->type, slice->runtime_shape, ptr);
@@ -771,8 +770,7 @@ ov::Tensor create_ov_output_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_d
     // Not for a KV cache of several streams: bound to its own input memory, the GPU result is wrong.
     const bool multi_stream_kv = GgmlOvDecoder::is_kvcache(ggml_tensor, nullptr) && ggml_tensor->ne[2] > 1;
     if (!ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS") && !ggml_decoder->is_static() &&
-        !ggml_decoder->is_splited_model() && !multi_stream_kv &&
-        (ggml_openvino_buffer_is_remote(ggml_tensor) || ggml_openvino_buffer_is_usm_host(ggml_tensor))) {
+        !ggml_decoder->is_splited_model() && !multi_stream_kv && ggml_openvino_buffer_is_remote(ggml_tensor)) {
         auto resolved = output_data;
         if (ggml_tensor->extra != nullptr) {
             auto * base = static_cast<ggml_openvino_extra_base *>(ggml_tensor->extra);
@@ -1693,7 +1691,7 @@ bool is_host_input(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder, const st
         return false;
     }
     const auto * t = ggml_decoder->get_input_ggml_tensor(name);
-    return t != nullptr && !ggml_openvino_buffer_is_remote(t) && !ggml_openvino_buffer_is_usm_host(t);
+    return t != nullptr && !ggml_openvino_buffer_is_remote(t);
 }
 
 // Off until the OpenVINO GPU plugin is fixed: it writes out of bounds when a dynamic output it bound to USM host memory
@@ -2917,16 +2915,6 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                     }
                 }
                 output_tensor = scratch;
-            } else if (ggml_openvino_buffer_is_usm_host(ggml_tensor)) {
-                // A tensor in GPU host memory that is not bound as a flat-KV virtual slice. The plugin fails when such an output shares memory with an input of the same call, so it gets a tensor of its own and is copied back.
-                auto & scratch = ggml_decoder->runtime_output_scratch[ov_output_names[i]];
-                const auto type = GgmlOvDecoder::get_ov_type(ggml_tensor);
-                const auto shape = GgmlOvDecoder::get_shape(ggml_tensor);
-                if (!scratch || scratch.get_element_type() != type || scratch.get_shape() != shape) {
-                    scratch = ov::Tensor(type, shape);
-                }
-                output_tensor = scratch;
-                staged_outputs.push_back({ggml_tensor->data, scratch.data(), scratch.get_byte_size()});
             } else {
                 output_tensor = create_ov_output_tensor(ggml_decoder, infer_request, i, ggml_tensor);
             }

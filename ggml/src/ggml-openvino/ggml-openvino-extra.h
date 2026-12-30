@@ -432,9 +432,6 @@ ggml_openvino_tensor_extra * ggml_openvino_create_tensor_extra(const ggml_tensor
 // Check if a tensor's buffer uses remote (device) memory (e.g. GPU USM)
 bool ggml_openvino_buffer_is_remote(const ggml_tensor * tensor);
 
-// Check if a tensor's buffer is GPU host memory (USM host): plain memory for the host, bound by the GPU plugin without a copy
-bool ggml_openvino_buffer_is_usm_host(const ggml_tensor * tensor);
-
 // Count a write into the tensor's buffer that does not go through the buffer interface (a graph output).
 void ggml_openvino_buffer_mark_written(const ggml_tensor * tensor);
 

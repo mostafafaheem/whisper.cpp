@@ -74,7 +74,7 @@ struct ggml_openvino_device_config {
     bool initialized = false;
     std::map<std::string, ggml_openvino_gpu_context> gpu_contexts;
     ov::AnyMap compile_config;
-    std::unordered_map<std::string, std::string> environment_variables;
+    std::map<std::string, std::string, std::less<>> environment_variables;
     clEnqueueMemFillINTEL_fn cl_mem_fill_fn = nullptr;
     clEnqueueMemcpyINTEL_fn cl_mem_cpy_fn = nullptr;
 
@@ -336,11 +336,13 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
 // A requantized weight keeps an integer zero point, also a MoE expert that the GPU requantizes to Q4_1_64.
 bool ggml_openvino_use_exact_zero_point(const ggml_tensor * tensor);
 
-// True if a dense asymmetric weight keeps the rounded integer zero point, which the fast compressed MatMul of the GPU plugin needs, and MUL_MAT adds back the rounding error. GPU only, opt-in with GGML_OPENVINO_ZP_CORRECTION=1.
+// True if a dense asymmetric weight keeps the rounded integer zero point, which the fast compressed MatMul of the GPU plugin needs, and MUL_MAT adds back the rounding error. GPU only, on by default for Q4_1, opt-in with GGML_OPENVINO_ZP_CORRECTION=1 for the other types, off with =0.
 bool ggml_openvino_use_zp_correction(const ggml_tensor * tensor);
 
 // rt_info key on the weight node: the node of the zero-point rounding error of each [row, group] (ggml-quants.cpp)
 constexpr const char * GGML_OV_ZP_CORRECTION = "ggml_ov_zp_correction";
+// on the f32 MatMul of raw target features (MUL_MAT op_case 6): a following RMS_NORM scales its input into f16 range
+constexpr const char * GGML_OV_F32_FEATURES = "ggml_ov_f32_features";
 
 // =====================================================
 // OpenVINO Tensor Extra Types
@@ -374,7 +376,7 @@ struct ggml_openvino_weight_extra : public ggml_openvino_extra_base {
 struct ggml_openvino_quantized_weight_extra : public ggml_openvino_extra_base {
     ov::Tensor weights;                     // U4 or U8 extracted weights
     ov::Tensor scales;                      // F16 scales
-    ov::Tensor zp;                          // U4 or U8 zero points (same type as weights)
+    ov::Tensor zp;                          // U4 or U8 zero points, F16 when exact
     std::shared_ptr<ov::Node> weight_node;  // Pre-built OpenVINO weight subgraph
 
     ggml_openvino_quantized_weight_extra(ov::Tensor w, ov::Tensor s, ov::Tensor z, std::shared_ptr<ov::Node> n) :
@@ -409,7 +411,7 @@ struct ggml_openvino_extracted_layout {
     size_t scales_offset = 0;   // Offset to scales in buffer
     size_t scales_size = 0;     // Size of scales in bytes
     size_t zp_offset = 0;       // Offset to zero points in buffer
-    size_t zp_size = 0;         // Size of zero points in bytes (U4 or U8)
+    size_t zp_size = 0;         // Size of zero points in bytes (U4 or U8, F16 when exact)
     bool is_u4;                 // true for U4 weights, false for U8
     bool is_u2 = false;         // true for 2-bit U2 weights (Q2_0); is_u4 is then false
     int64_t weights_per_block;  // weights per scale/zp block
@@ -436,8 +438,15 @@ bool ggml_openvino_buffer_is_usm_host(const ggml_tensor * tensor);
 // Count a write into the tensor's buffer that does not go through the buffer interface (a graph output).
 void ggml_openvino_buffer_mark_written(const ggml_tensor * tensor);
 
-// The rows of one layer of whisper's flat KV buffer in attention layout, [1, n_head, rows, head_size]. `view` is the K or V of an attention, [head_size, rows, n_head] over memory laid out as [rows][n_head][head_size]. The buffer keeps the copy and fills it again after a write into the buffer.
-ov::Tensor ggml_openvino_kv_heads_tensor(const ggml_tensor * view, const ov::element::Type & type);
+// The rows of one layer of a flat KV buffer in attention layout, [1, n_head, rows, head_size], copied from
+// [rows][n_head][head_size] at |byte_offset| in |buf|. The buffer keeps the copy and refreshes it after a write.
+ov::Tensor ggml_openvino_kv_heads_tensor(const ggml_tensor * buf,
+                                         size_t byte_offset,
+                                         size_t n_head,
+                                         size_t rows,
+                                         size_t head_size,
+                                         const ov::element::Type & type,
+                                         const void ** out_data = nullptr);
 
 // Register an extra with the tensor's OpenVINO buffer context for proper lifetime management.
 // This sets tensor->extra and tracks the extra in the buffer context for cleanup.
@@ -446,15 +455,14 @@ void ggml_openvino_buffer_register_extra(ggml_tensor * tensor, ggml_openvino_ext
 // Tell the weight release that a weight was processed in place after its upload
 void ggml_openvino_note_weight_repacked(const ggml_tensor * tensor, bool use_bias);
 
+// Track flat 1-D transposed-V KV buffers that OpenVINO wrote in token-major layout (-nfa),
+// so read-only consumers only reinterpret buffers produced by OpenVINO.
+void ggml_openvino_mark_flat_kv_token_major(const ggml_tensor * base);
+bool ggml_openvino_is_flat_kv_token_major(const ggml_tensor * base);
+
 // =====================================================
 // OpenVINO Backend Context and Interface
 // =====================================================
 struct ggml_backend_openvino_context {
-    int device = 0;
-    std::string name = "OpenVINO";
-    std::string description = "OpenVINO Backend Context";
-
-    std::shared_ptr<void> runtime_context = nullptr;
-
-    ggml_backend_openvino_context() = default;
+    std::shared_ptr<void> runtime_context;
 };

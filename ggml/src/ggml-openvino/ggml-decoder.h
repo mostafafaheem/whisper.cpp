@@ -81,7 +81,10 @@ struct ModelParams {
                cacheless_output_rows == other.cacheless_output_rows;
     }
 
-    bool kv_buffer_changed(const ModelParams & other) const { return kv_buffer_ctx_id != other.kv_buffer_ctx_id; }
+    bool kv_buffer_changed(const ModelParams & other) const {
+        // without a KV cache, ctx_per_seq is the token count
+        return kv_buffer_ctx_id != other.kv_buffer_ctx_id || (!is_cacheless_attn && ctx_per_seq != other.ctx_per_seq);
+    }
 
     // one KV head in some layer (MLA's compressed KV, MQA)
     bool has_single_kv_head() const {
@@ -102,7 +105,9 @@ struct ComputeParams {
     int seq_active_start = 0;
     int attention_size = -1;
     int attention_size_swa = -1;
-    int attention_size_static = -1;  // encoder/cross-attn KV fill level (whisper)
+    int n_kv = -1;                   // KV rows that the KQ mask covers, before a static graph picks its window
+    int flat_kv_write_head = -1;     // shared write head for flat multi-layer self-attn KV (whisper)
+    int flat_kv_write_len = -1;      // token count written at flat_kv_write_head
     // OV names of the KQ mask inputs that n_seq_active (mask->ne[3]) and attention_size(_swa) (mask->ne[0]) were read from
     std::string mask_name;
     std::string mask_swa_name;
@@ -243,10 +248,6 @@ public:
                                                      const std::string & name,
                                                      size_t view_index) const override;
 
-    virtual ov::PartialShape get_view_input_src_ov_shape(int node_idx,
-                                                         const std::string & name,
-                                                         size_t view_index) const override;
-
     virtual std::string get_view_input_name(int node_idx, const std::string & name, size_t view_index) const override;
 
     virtual std::string get_view_input_src_name(int node_idx,
@@ -337,8 +338,13 @@ public:
     virtual std::set<std::string> get_cache_output_names() const override {
         std::set<std::string> names;
         for (const auto & name : m_model_output_names) {
-            const ggml_tensor * tensor = m_model_outputs.at(name);
-            if (is_kvcache(tensor, nullptr) || is_recurrent_cache(tensor)) {
+            if (m_flat_kv_slices.count(name) != 0 || m_flat_kv_append_outputs.count(name) != 0) {
+                names.insert(name);
+                continue;
+            }
+            const auto it = m_model_outputs.find(name);
+            if (it != m_model_outputs.end() &&
+                (is_kvcache(it->second, nullptr) || is_recurrent_cache(it->second))) {
                 names.insert(name);
             }
         }
@@ -441,17 +447,91 @@ public:
     // True if the KV cache is an input of this graph in the 4-D layout (see is_kvcache_4d)
     bool is_kvcache_4d_input(const ggml_tensor * cache) const { return m_kvcache_4d.count(cache) != 0; }
 
-    // True if the view is the K or the V of an attention that reads the rows of one layer straight from whisper's flat KV buffer (see find_flat_kv_rows). The view is then a model input of shape [1, rows, n_head, head_size], bound over the rows of the buffer.
-    bool is_flat_kv_read(const ggml_tensor * view) const { return m_flat_kv_reads.count(view) != 0; }
-
-    // True if such a view is read in attention layout instead, [1, n_head, rows, head_size]: the graph does not write its buffer, so the model input is the copy that the backend keeps in that layout (ggml_openvino_kv_heads_tensor).
-    bool is_flat_kv_heads_read(const ggml_tensor * view) const { return m_flat_kv_heads.count(view) != 0; }
-
     // Can the backend keep a copy of the rows of this flat KV buffer in attention layout?
     static bool can_keep_kv_heads(const ggml_tensor * buf);
 
-    // True if the node is a CPY that writes new rows into whisper's flat KV buffer (see find_flat_kv_rows). The model output is then these rows alone, bound over the rows of the buffer.
-    bool is_flat_kv_write(const ggml_tensor * node) const { return m_flat_kv_writes.count(node) != 0; }
+    // Per-layer virtual slice description for a flat 1-D multi-layer KV buffer (e.g. Whisper).
+    struct FlatKvSliceInfo {
+        const ggml_tensor * base = nullptr;
+        size_t byte_offset = 0;
+        ov::Shape runtime_shape;
+        ov::PartialShape model_shape;
+        ov::element::Type type;
+        bool is_input = false;
+        bool is_output = false;
+        bool is_static_append = false;
+        bool pre_transposed = false;
+        std::string output_port_name;
+    };
+
+    const std::map<std::string, FlatKvSliceInfo> & get_flat_kv_slices() const { return m_flat_kv_slices; }
+
+    std::optional<FlatKvSliceInfo> get_flat_kv_slice(const std::string & name) const {
+        auto it = m_flat_kv_slices.find(name);
+        if (it == m_flat_kv_slices.end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
+    std::optional<FlatKvSliceInfo> get_flat_kv_append_slice(const std::string & output_name) const {
+        auto it = m_flat_kv_append_outputs.find(output_name);
+        if (it == m_flat_kv_append_outputs.end()) {
+            return std::nullopt;
+        }
+        return get_flat_kv_slice(it->second);
+    }
+
+    virtual std::optional<ov::frontend::ggml::FlatKvNodeInfo> get_flat_kv_node_info(int node_idx,
+                                                                                     int input_idx = -1) const override {
+        if (input_idx == -1) {
+            auto it = m_flat_kv_write_info.find(node_idx);
+            return it == m_flat_kv_write_info.end() ? std::nullopt : std::optional(it->second);
+        }
+        auto it = m_flat_kv_read_info.find({node_idx, input_idx});
+        return it == m_flat_kv_read_info.end() ? std::nullopt : std::optional(it->second);
+    }
+
+    virtual std::optional<ov::frontend::ggml::FusedSdpaInfo> get_fused_sdpa_info(int node_idx) const override {
+        auto it = m_fused_sdpa_info.find(node_idx);
+        return it == m_fused_sdpa_info.end() ? std::nullopt : std::optional(it->second);
+    }
+
+    virtual bool is_fused_sdpa_skipped(int node_idx) const override {
+        return m_fused_sdpa_skipped_nodes.count(node_idx) != 0;
+    }
+
+    static bool is_flat_kv_transposed_v_write(const ggml_tensor * node);
+    void mark_flat_kv_transposed_writes() const;
+
+    // Reuse a cached ov::Tensor for a virtual flat-KV slice (keyed by port name and backing pointer).
+    template <typename Make>
+    ov::Tensor cached_kv_slice_tensor_ptr(const std::string & port_name,
+                                          const void * ptr,
+                                          size_t buffer_ctx_id,
+                                          const ov::element::Type & type,
+                                          const ov::Shape & shape,
+                                          Make && make) const {
+        auto & entry = m_kv_slice_tensor_cache[port_name];
+        if (!entry.tensor || entry.data != ptr || entry.type != type || entry.shape != shape ||
+            entry.buffer_ctx_id != buffer_ctx_id) {
+            entry = {ptr, type, shape, make(), next_tensor_id(), buffer_ctx_id};
+        }
+        m_last_kv_tensor_id = entry.id;
+        return entry.tensor;
+    }
+
+    template <typename Make>
+    ov::Tensor cached_kv_slice_tensor(const std::string & port_name,
+                                      const ggml_tensor * base,
+                                      size_t byte_offset,
+                                      size_t buffer_ctx_id,
+                                      const ov::element::Type & type,
+                                      const ov::Shape & shape,
+                                      Make && make) const {
+        const void * ptr = static_cast<const uint8_t *>(base->data) + byte_offset;
+        return cached_kv_slice_tensor_ptr(port_name, ptr, buffer_ctx_id, type, shape, std::forward<Make>(make));
+    }
 
     // True if each row of the KV cache holds one token. With `-fa off`, llama.cpp keeps the V cache transposed
     // and writes it one element per row, so its first rows do not hold the first tokens.
@@ -541,6 +621,13 @@ public:
     static std::string compute_op_type(const ggml_tensor * node);
     void add_extra_inputs();
 
+    struct FlatKvViewBinding {
+        const ggml_tensor * tensor = nullptr;
+        int64_t ne0 = 0;  // 0 for Pattern A reads where n_kv grows each token
+        int64_t ne1 = 0;  // 0 for Pattern A reads where n_kv grows each token
+        size_t nb1 = 0;
+        size_t view_offs = 0;
+    };
     void update_io(ggml_cgraph * cgraph);
     bool is_bound_to(const ggml_cgraph * cgraph) const;
 
@@ -629,16 +716,6 @@ public:
         const auto * ids = tensor->src[1];
         return table && table->buffer && table->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                ids && (ids->flags & GGML_TENSOR_FLAG_INPUT) && ids->type == GGML_TYPE_I32 && is_inp_tok(ids, tensor);
-    }
-
-    // A 2-D float graph input feeding a matmul as src[1]. Speculative decoding hands the draft the
-    // target's hidden features this way ([n_embd, n_tokens], with no GET_ROWS lookup, so none of the
-    // other seeds match it) and the token count differs between the prompt pass and the shorter
-    // draft blocks, so its token dim must stay dynamic.
-    static bool is_inp_embd_2d(const ggml_tensor * tensor, const ggml_tensor * op) {
-        return (tensor->flags & GGML_TENSOR_FLAG_INPUT) && tensor->op == GGML_OP_NONE &&
-               tensor->type == GGML_TYPE_F32 && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
-               op->op == GGML_OP_MUL_MAT && tensor == op->src[1];
     }
 
     static bool is_inp_mask(const ggml_tensor * tensor, const ggml_tensor * op) {
@@ -890,12 +967,13 @@ public:
 
 private:
     void set_input_output();
-    void find_flat_kv_rows();
-    int compute_op_case(const ggml_tensor * node) const;
+    int compute_op_case(const ggml_tensor * node, int node_idx = -1) const;
     bool is_gdn_out_prescaled(const ggml_tensor * gdn) const;
     bool node_is_used_as_src(const int node_idx);
     void compute_model_inputs();
     void compute_model_outputs();
+    void detect_flat_kv_patterns();
+    void detect_fused_sdpa_patterns();
 
     // True if tensor is the inp->s_copy index leaf gathered by a recurrent state cache GET_ROWS
     // (possibly through a VIEW), so it gets a dynamic [1,1,1,-1] graph-input shape.
@@ -912,6 +990,8 @@ private:
     ggml_cgraph * m_cgraph = nullptr;
     // the tensors of m_cgraph that this decoder points at, for is_bound_to()
     std::vector<const ggml_tensor *> m_graph_tensors;
+    // flat-KV view geometry captured in detect_flat_kv_patterns() so same-arena audio_ctx/n_ctx changes rebind
+    std::vector<FlatKvViewBinding> m_flat_kv_view_bindings;
     // static decoders only: the first node of m_cgraph that has a tensor as a source
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> m_first_user;
     void build_first_user();
@@ -929,16 +1009,17 @@ private:
     std::vector<NodeInfo> m_node_info_list;
     std::map<ggml_tensor *, int> m_node_dynamic_dims;
     std::set<const ggml_tensor *> m_kvcache_4d;
-    // whisper's flat KV buffers that this graph reads and writes by rows, see find_flat_kv_rows()
-    std::set<const ggml_tensor *> m_flat_kv_bufs;
-    // the K and V views of the attentions that read them
-    std::set<const ggml_tensor *> m_flat_kv_reads;
-    // those of them that are read in attention layout
-    std::set<const ggml_tensor *> m_flat_kv_heads;
-    // the CPYs that write them, each with the read views that get its rows (none if no attention of the graph reads them)
-    std::map<const ggml_tensor *, std::vector<const ggml_tensor *>> m_flat_kv_writes;
-    // those of them whose rows a later CPY of the graph replaces, which are no model outputs
-    std::set<const ggml_tensor *> m_flat_kv_overwritten;
+    std::set<const ggml_tensor *> m_flat_kv_scratch_buffers;
+    std::set<const ggml_tensor *> m_flat_kv_bases;
+    std::vector<const ggml_tensor *> m_flat_kv_transposed_write_bases;
+    std::set<int> m_flat_kv_scratch_writes;
+    std::set<int> m_flat_kv_scratch_reads;
+    std::map<std::string, FlatKvSliceInfo> m_flat_kv_slices;
+    std::map<std::string, std::string> m_flat_kv_append_outputs;
+    std::map<int, ov::frontend::ggml::FlatKvNodeInfo> m_flat_kv_write_info;
+    std::map<std::pair<int, int>, ov::frontend::ggml::FlatKvNodeInfo> m_flat_kv_read_info;
+    std::map<int, ov::frontend::ggml::FusedSdpaInfo> m_fused_sdpa_info;
+    std::set<int> m_fused_sdpa_skipped_nodes;
     // The expert-plane VIEWs and inner ADDs of the expert sums that translate_moe_tiled replaces. They are not
     // used, and are translated as pass-throughs: building them can fail, e.g. a VIEW of the last layer whose row
     // count (the output rows) differs from the one its static shape was derived with.
@@ -951,9 +1032,11 @@ private:
         ov::Shape shape;
         ov::Tensor tensor;
         uint64_t id = 0;
+        size_t buffer_ctx_id = 0;
     };
 
     mutable std::map<const ggml_tensor *, kv_tensor_entry> m_kv_tensor_cache;
+    mutable std::map<std::string, kv_tensor_entry> m_kv_slice_tensor_cache;
     mutable uint64_t m_tensor_id = 0;
     mutable uint64_t m_last_kv_tensor_id = 0;
     mutable std::vector<ov_port_binding> m_input_bindings;

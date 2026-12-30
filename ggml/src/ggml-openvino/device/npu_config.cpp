@@ -63,8 +63,8 @@ ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     set_compile_option_from_env("GGML_OPENVINO_NPUW_DUMP_IO", "NPUW_DUMP_IO");
     // Comma-separated KEY=VALUE pairs appended last, so they override anything above.
     // Escape hatch for bisecting plugin options without a rebuild.
-    ggml_openvino_apply_config_overrides(compile_config, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_CONFIG"), "NPU");
     const char * npu_spec = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_CONFIG");
+    ggml_openvino_apply_config_overrides(compile_config, npu_spec, "NPU");
     npu_funcall_async_set = npu_spec != nullptr && strstr(npu_spec, "NPUW_FUNCALL_ASYNC") != nullptr;
     // A property of the NPUW LLM pipeline, which the backend does not use: ggml_openvino_npu_decode_config() sets
     // the decode graph properties that it selects there.
@@ -150,7 +150,7 @@ bool ggml_openvino_npu_moe_prefill_async_off() {
 
 ov::AnyMap ggml_openvino_npu_prefill_config(const ov::AnyMap & base, const GgmlOvDecoder & decoder) {
     ov::AnyMap prefill_config = base;
-    // Encoders run once as a prefill. Their base has no NPUW keys and they have no attention history.
+    // Encoders run once as a prefill and have no attention history.
     if (decoder.get_model_params().is_cacheless_attn && ggml_openvino_is_npu()) {
         ggml_openvino_apply_config_overrides(prefill_config, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_ENCODER_CONFIG"),
                                              "NPU_ENCODER");

@@ -56,9 +56,10 @@ struct graph_key {
 
     graph_key(const ggml_cgraph * cgraph, bool is_static, bool include_inputs = false, bool dynamic_vision = false) :
         n_nodes(cgraph->n_nodes), n_leaves(cgraph->n_leafs) {
+        char cname_buf[GGML_MAX_NAME];
         if (n_nodes > 0) {
-            first_node_name = cgraph->nodes[0]->name;
-            last_node_name = cgraph->nodes[n_nodes - 1]->name;
+            first_node_name = std::string(ggml_openvino_canonical_node_name(cgraph->nodes[0], cname_buf));
+            last_node_name = std::string(ggml_openvino_canonical_node_name(cgraph->nodes[n_nodes - 1], cname_buf));
         }
 
         std::vector<const ggml_tensor *> graph_nodes(cgraph->nodes, cgraph->nodes + cgraph->n_nodes);
@@ -77,15 +78,11 @@ struct graph_key {
         }
         for (int i = 0; i < n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
-            add_bytes(names_hash, node->name);
+            add_bytes(names_hash, ggml_openvino_canonical_node_name(node, cname_buf));
             add_bytes(params_hash, {reinterpret_cast<const char *>(node->op_params),
                                     ggml_openvino_n_constant_op_params(node) * sizeof(node->op_params[0])});
             if (!is_static && node->op == GGML_OP_ROPE) {
                 n_tokens = node->src[1]->ne[0] / GgmlOvDecoder::get_inp_pos_n_planes(node);
-            }
-            if (node->op == GGML_OP_MUL_MAT && ggml_prec_get_src(node, 1) == GGML_PREC_F32) {
-                // Node precision guards are part of the compiled graph, including in the dynamic disk cache.
-                input_srcs.push_back("f32_matmul_" + std::to_string(i));
             }
             // A later model load may use the same graph names and shapes but new
             // weights. Allocation generations survive pointer reuse, whereas
@@ -111,6 +108,18 @@ struct graph_key {
                         weight_buffer_ids.push_back(id);
                     }
                 }
+                // A LoRA adapter is not in a weight buffer, and another adapter can have the same tensor names. Its rank is part of the input shapes, and its quantized tensors and its experts are constants.
+                if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_GET_ROWS) &&
+                    src == node->src[0] && src->op == GGML_OP_NONE && buffer &&
+                    buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY) {
+                    add_bytes(params_hash, {reinterpret_cast<const char *>(src->ne), sizeof(src->ne)});
+                    if (ggml_is_quantized(src->type) || node->op == GGML_OP_MUL_MAT_ID) {
+                        // a host buffer has no id, so use the address
+                        size_t id = ggml_backend_openvino_buffer_get_ctx_id(buffer);
+                        id = id != 0 ? id : reinterpret_cast<size_t>(src->data);
+                        add_bytes(params_hash, {reinterpret_cast<const char *>(&id), sizeof(id)});
+                    }
+                }
                 // whisper.cpp passes the result of one graph to the next one this way (ggml_view_tensor).
                 const bool is_leaf_view = src->op == GGML_OP_NONE && src->view_src != nullptr;
                 if ((src->op != GGML_OP_NONE || is_leaf_view || strchr(src->name, '#') != nullptr) &&
@@ -124,13 +133,18 @@ struct graph_key {
                     }
                 }
             }
-            // The inputs for whisper's flat K and V depend on the kind of their buffer (see GgmlOvDecoder::find_flat_kv_rows).
+            // The inputs for whisper's flat K and V depend on the kind of their buffer (pre-transposed kv_heads vs raw rows).
             if (node->op == GGML_OP_FLASH_ATTN_EXT) {
                 for (const auto * src : {node->src[1], node->src[2]}) {
                     const auto * buf = src->view_src;
                     if (buf != nullptr && ggml_n_dims(buf) == 1 && !GgmlOvDecoder::can_keep_kv_heads(buf)) {
                         input_srcs.push_back("flat_kv_rows_" + std::to_string(i));
                     }
+                }
+            } else if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr && node->src[0]->view_src != nullptr) {
+                const auto * buf = node->src[0]->view_src;
+                if (ggml_n_dims(buf) == 1 && !GgmlOvDecoder::can_keep_kv_heads(buf)) {
+                    input_srcs.push_back("flat_kv_rows_" + std::to_string(i));
                 }
             }
             if (GgmlOvDecoder::is_sampling_view(node)) {
@@ -157,6 +171,27 @@ struct graph_key {
                         shape += ":" + std::to_string(root->ne[dim]);
                     }
                     input_srcs.push_back(std::move(shape));
+                }
+            }
+            // On the static path, flat cross-attention KV slices (e.g. Whisper kv_cross) bake audio_ctx into
+            // Parameter shapes (both -fa FLASH_ATTN_EXT and -nfa unfused MUL_MAT -> SOFT_MAX).
+            if (is_static) {
+                const ggml_tensor * cross_k_view = nullptr;
+                if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[3] == nullptr) {
+                    cross_k_view = node->src[1];
+                } else if (node->op == GGML_OP_SOFT_MAX && node->src[1] == nullptr && node->src[0] != nullptr &&
+                           node->src[0]->op == GGML_OP_MUL_MAT) {
+                    cross_k_view = node->src[0]->src[0];
+                }
+                if (cross_k_view != nullptr && cross_k_view->op == GGML_OP_VIEW && cross_k_view->view_src != nullptr) {
+                    const auto * base = cross_k_view->view_src;
+                    if (base->op == GGML_OP_NONE && base->view_src == nullptr && base->ne[1] == 1 &&
+                        base->ne[2] == 1 && base->ne[3] == 1) {
+                        const std::string tag = "flat_kv_cross:" + std::to_string(cross_k_view->ne[1]);
+                        if (std::find(input_srcs.begin(), input_srcs.end(), tag) == input_srcs.end()) {
+                            input_srcs.push_back(tag);
+                        }
+                    }
                 }
             }
         }
@@ -260,16 +295,18 @@ struct graph_key_hash {
     }
 };
 
-// One compiled model of a static graph: its phase, KV window, SWA window and output count.
+// One compiled model of a static graph: its phase, prefill chunk, KV window, SWA window and output count.
 struct ov_static_variant_key {
     bool prefill = false;
+    int prefill_chunk = 0;
     int attention_size = -1;
     int attention_size_swa = -1;
     int output_len = 1;
 
     bool operator<(const ov_static_variant_key & other) const {
-        return std::tie(prefill, output_len, attention_size_swa, attention_size) <
-               std::tie(other.prefill, other.output_len, other.attention_size_swa, other.attention_size);
+        return std::tie(prefill, prefill_chunk, output_len, attention_size_swa, attention_size) <
+               std::tie(other.prefill, other.prefill_chunk, other.output_len, other.attention_size_swa,
+                        other.attention_size);
     }
 
     bool operator==(const ov_static_variant_key & other) const { return !(*this < other) && !(other < *this); }
@@ -404,17 +441,7 @@ struct ov_runtime_context {
 
     // Adds a new entry for `key`. A full cache first drops the graph shape that has gone longest unused.
     std::shared_ptr<decoder_runtime_ctx> add_locked(const graph_key & key, bool is_static) {
-        const size_t limit = is_static ? max_static_graphs : max_dynamic_graphs;
-        while (!lru_keys.empty() && decoder_cache.size() >= limit) {
-            decoder_cache.erase(lru_keys.front());
-            lru_keys.pop_front();
-        }
-        const auto same_kind = [&key](const graph_key & k) {
-            return key.reads_other_graph ? k.reads_other_graph : k.same_except_params(key);
-        };
-        const size_t max_same_kind = key.reads_other_graph ? max_graphs_reading_other : max_graphs_other_params;
-        while (std::count_if(lru_keys.begin(), lru_keys.end(), same_kind) >= (ptrdiff_t) max_same_kind) {
-            const auto oldest = std::find_if(lru_keys.begin(), lru_keys.end(), same_kind);
+        const auto drop = [this](std::list<graph_key>::iterator oldest) {
             const auto slot = decoder_cache.find(*oldest);
             {
                 // the shared cache would keep the compiled model alive
@@ -423,6 +450,17 @@ struct ov_runtime_context {
             }
             decoder_cache.erase(slot);
             lru_keys.erase(oldest);
+        };
+        const size_t limit = is_static ? max_static_graphs : max_dynamic_graphs;
+        while (!lru_keys.empty() && decoder_cache.size() >= limit) {
+            drop(lru_keys.begin());
+        }
+        const auto same_kind = [&key](const graph_key & k) {
+            return key.reads_other_graph ? k.reads_other_graph : k.same_except_params(key);
+        };
+        const size_t max_same_kind = key.reads_other_graph ? max_graphs_reading_other : max_graphs_other_params;
+        while (std::count_if(lru_keys.begin(), lru_keys.end(), same_kind) >= (ptrdiff_t) max_same_kind) {
+            drop(std::find_if(lru_keys.begin(), lru_keys.end(), same_kind));
         }
         auto ctx = std::make_shared<decoder_runtime_ctx>(std::make_shared<std::mutex>());
         lru_keys.push_back(key);

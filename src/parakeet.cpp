@@ -818,30 +818,40 @@ static bool parakeet_enc_state_init(
     return true;
 }
 
+static ggml_backend_dev_t parakeet_select_gpu_device(const parakeet_context_params & params, bool log_devices) {
+    if (!params.use_gpu || params.gpu_device < 0) {
+        return nullptr;
+    }
+
+    std::vector<ggml_backend_dev_t> gpus;
+    std::vector<ggml_backend_dev_t> igpus;
+
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev_cur = ggml_backend_dev_get(i);
+        enum ggml_backend_dev_type dev_type = ggml_backend_dev_type(dev_cur);
+        if (log_devices) {
+            PARAKEET_LOG_INFO("%s: device %zu: %s (type: %d)\n", __func__, i, ggml_backend_dev_name(dev_cur), dev_type);
+        }
+        if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            gpus.push_back(dev_cur);
+        } else if (dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            igpus.push_back(dev_cur);
+        }
+    }
+
+    // Prefer GPU devices over IGPU devices; only fall back to IGPU when no GPU exists (matches llama.cpp)
+    const auto & candidates = !gpus.empty() ? gpus : igpus;
+    if ((size_t) params.gpu_device < candidates.size()) {
+        return candidates[params.gpu_device];
+    }
+
+    return nullptr;
+}
+
 static ggml_backend_t parakeet_backend_init_gpu(const parakeet_context_params & params) {
     ggml_log_set(g_state.log_callback, g_state.log_callback_user_data);
 
-    ggml_backend_dev_t dev = nullptr;
-
-    int cnt = 0;
-    if (params.use_gpu) {
-        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            ggml_backend_dev_t dev_cur = ggml_backend_dev_get(i);
-            enum ggml_backend_dev_type dev_type = ggml_backend_dev_type(dev_cur);
-            const char * dev_name = ggml_backend_dev_name(dev_cur);
-            PARAKEET_LOG_INFO("%s: device %zu: %s (type: %d)\n", __func__, i, dev_name, dev_type);
-            if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                PARAKEET_LOG_INFO("%s: found GPU device %zu: %s (type: %d, cnt: %d)\n", __func__, i, dev_name, dev_type, cnt);
-                if (cnt == params.gpu_device) {
-                    dev = dev_cur;
-                }
-
-                if (++cnt > params.gpu_device) {
-                    break;
-                }
-            }
-        }
-    }
+    ggml_backend_dev_t dev = parakeet_select_gpu_device(params, /*log_devices=*/true);
 
     if (dev == nullptr) {
         PARAKEET_LOG_INFO("%s: no GPU found\n", __func__);
@@ -896,22 +906,10 @@ static buft_list_t make_buft_list(parakeet_context_params & params) {
     buft_list_t buft_list;
 
     // GPU
-    if (params.use_gpu) {
-        int cnt = 0;
-        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                if (cnt == params.gpu_device) {
-                    auto * buft = ggml_backend_dev_buffer_type(dev);
-                    if (buft) {
-                        buft_list.emplace_back(dev, buft);
-                    }
-                }
-
-                if (++cnt > params.gpu_device) {
-                    break;
-                }
-            }
+    if (ggml_backend_dev_t dev = parakeet_select_gpu_device(params, /*log_devices=*/false)) {
+        auto * buft = ggml_backend_dev_buffer_type(dev);
+        if (buft) {
+            buft_list.emplace_back(dev, buft);
         }
     }
 

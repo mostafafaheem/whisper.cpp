@@ -259,47 +259,9 @@ For more information about the ANEForge implementation, see PR [#3905](https://g
 
 ## OpenVINO support
 
-On platforms that support [OpenVINO](https://github.com/openvinotoolkit/openvino), the Encoder inference can be executed
-on OpenVINO-supported devices including x86 CPUs and Intel GPUs (integrated & discrete).
+On platforms that support [OpenVINO](https://github.com/openvinotoolkit/openvino), `whisper.cpp` can accelerate both encoder and decoder inference using the `ggml-openvino` backend on OpenVINO-supported devices including CPUs, Intel GPUs (integrated & discrete), and Intel NPUs. No separate model conversion step is required.
 
-This can result in significant speedup in encoder performance. Here are the instructions for generating the OpenVINO model and using it with `whisper.cpp`:
-
-- First, setup python virtual env. and install python dependencies. Python 3.10 is recommended.
-
-  Windows:
-
-  ```powershell
-  cd models
-  python -m venv openvino_conv_env
-  openvino_conv_env\Scripts\activate
-  python -m pip install --upgrade pip
-  pip install -r requirements-openvino.txt
-  ```
-
-  Linux and macOS:
-
-  ```bash
-  cd models
-  python3 -m venv openvino_conv_env
-  source openvino_conv_env/bin/activate
-  python -m pip install --upgrade pip
-  pip install -r requirements-openvino.txt
-  ```
-
-- Generate an OpenVINO encoder model. For example, to generate a `base.en` model, use:
-
-  ```
-  python convert-whisper-to-openvino.py --model base.en
-  ```
-
-  This will produce ggml-base.en-encoder-openvino.xml/.bin IR model files. It's recommended to relocate these to the same folder as `ggml` models, as that
-  is the default location that the OpenVINO extension will search at runtime.
-
-- Build `whisper.cpp` with OpenVINO support:
-
-  Download OpenVINO package from [release page](https://github.com/openvinotoolkit/openvino/releases). The recommended version to use is [2026.3.0](https://github.com/openvinotoolkit/openvino/releases/tag/2026.3.0). Ready to use Binaries of the required libraries can be found in the [OpenVino Archives](https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.3/)
-
-  After downloading & extracting package onto your development system, set up required environment by sourcing setupvars script. For example:
+- Install the [OpenVINO runtime](https://github.com/openvinotoolkit/openvino/releases) (or download binaries from the [OpenVINO Archives](https://storage.openvinotoolkit.org/repositories/openvino/packages/)) and source the environment setup script:
 
   Linux:
 
@@ -309,38 +271,28 @@ This can result in significant speedup in encoder performance. Here are the inst
 
   Windows (cmd):
 
-  ```powershell
+  ```bat
   C:\Path\To\openvino_toolkit_windows\setupvars.bat
   ```
 
-  And then build the project using cmake:
+- Build `whisper.cpp` with OpenVINO support:
 
   ```bash
-  cmake -B build -DWHISPER_OPENVINO=1
+  cmake -B build -DGGML_OPENVINO=1
   cmake --build build -j --config Release
   ```
 
-- Run the examples as usual. For example:
+- Select the target OpenVINO device via `GGML_OPENVINO_DEVICE` (`CPU`, `GPU`, or `NPU`; defaults to `CPU`) and run as usual:
 
-  ```text
-  $ ./build/bin/whisper-cli -m models/ggml-base.en.bin -f samples/jfk.wav
-
-  ...
-
-  whisper_ctx_init_openvino_encoder: loading OpenVINO model from 'models/ggml-base.en-encoder-openvino.xml'
-  whisper_ctx_init_openvino_encoder: first run on a device may take a while ...
-  whisper_openvino_init: path_model = models/ggml-base.en-encoder-openvino.xml, device = GPU, cache_dir = models/ggml-base.en-encoder-openvino-cache
-  whisper_ctx_init_openvino_encoder: OpenVINO model loaded
-
-  system_info: n_threads = 4 / 8 | AVX = 1 | AVX2 = 1 | AVX512 = 0 | FMA = 1 | NEON = 0 | ARM_FMA = 0 | F16C = 1 | FP16_VA = 0 | WASM_SIMD = 0 | BLAS = 0 | SSE3 = 1 | VSX = 0 | COREML = 0 | OPENVINO = 1 |
-
-  ...
+  ```bash
+  GGML_OPENVINO_DEVICE=GPU ./build/bin/whisper-cli -m models/ggml-base.en.bin -f samples/jfk.wav
   ```
 
-  The first time run on an OpenVINO device is slow, since the OpenVINO framework will compile the IR (Intermediate Representation) model to a device-specific 'blob'. This device-specific blob will get
-  cached for the next run.
+  To cache compiled OpenVINO models across runs, set `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`:
 
-For more information about the OpenVINO implementation please refer to PR [#1037](https://github.com/ggml-org/whisper.cpp/pull/1037).
+  ```bash
+  GGML_OPENVINO_DEVICE=NPU GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR=./ov_cache ./build/bin/whisper-cli -m models/ggml-base.en.bin -f samples/jfk.wav
+  ```
 
 ## AMD Ryzen™ AI NPU support
 
